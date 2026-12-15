@@ -34,16 +34,31 @@ npm test            # API tests (vitest)
 npm run typecheck
 ```
 
-## Production
+## Deploy
 
-```bash
-npm run build
-NODE_ENV=production npm start
-```
+The `Dockerfile` builds the production server (port 4000). On Dokploy, or any Docker host:
 
-- Every setting is explained in `.env.example`. Use a real Postgres in production (`DATABASE_URL`). The server
-  refuses to start in production with the demo JWT secret or `CORS_ORIGIN=*`.
-- To serve the web app from this server too, build it in the frontend repo (`npm run build -w partner-web`) and point
-  `WEB_DIST_DIR` at its `web/dist` folder.
-- Put HTTPS in front: the Play Store build of the app only talks to https.
-- **SMS:** set `SMS_PROVIDER` (MSG91, Twilio or your own webhook). India needs DLT registration for OTP SMS.
+1. Create a Postgres database and copy its internal connection URL.
+2. Create an application from this repo with build type **Dockerfile**.
+3. Set its environment (every setting is explained in `.env.example`):
+
+   ```bash
+   NODE_ENV=production
+   DATABASE_URL=postgresql://…      # from step 1
+   JWT_SECRET=…                     # node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+   CORS_ORIGIN=https://<web domain>,https://localhost,capacitor://localhost
+   PUBLIC_WEB_URL=https://<web domain>
+   ADMIN_PHONE=<mobile number>      # becomes the first ops admin on an empty database
+   ```
+
+4. Mount a persistent volume at `/data` (uploaded photos).
+5. Point a domain at container port 4000 with HTTPS (the Play Store build of the app only talks to https), deploy,
+   and check `https://<api domain>/health`.
+
+The server refuses to start in production with the demo JWT secret or `CORS_ORIGIN=*`.
+
+- **Login codes:** until `SMS_PROVIDER` is set (MSG91, Twilio or your own webhook), codes are only written to the
+  server log. India needs DLT registration for OTP SMS.
+- **Demo server:** `SEED_DEMO=true`, `SIMULATOR=true` and `DEV_HINTS=true` give the simulated demo city with the demo
+  logins. Every login code is then `123456`, so never use them with real accounts.
+- **Without Docker:** `npm run build`, then `npm start` with the same environment.
