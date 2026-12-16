@@ -69,6 +69,10 @@ const BOT_NAMES = [
 ];
 
 const ALL_SKILLS = SKILLS.map((s) => s.key);
+/** Bots carry more cash than people before the hub asks for it. */
+const cashLimitFor = (p: { isBot: boolean }) => (p.isBot ? 8000 : 5000);
+/** Seeded technicians deposit once their cash passes this share of the limit. */
+const CASH_DEPOSIT_SHARE = 0.5;
 
 async function bulkInsert(q: Queryable, table: string, columns: string[], rows: unknown[][], chunk = 150) {
   for (let i = 0; i < rows.length; i += chunk) {
@@ -242,7 +246,7 @@ export async function seedDatabase(database: Database, opts: { history?: boolean
               },
           p.isBot,
           addDays(new Date(), -randInt(150, 420)).toISOString(),
-          p.isBot ? 8000 : 5000,
+          cashLimitFor(p),
         ];
       }),
     );
@@ -513,8 +517,10 @@ async function seedHistory(q: Queryable, partners: PartnerSeed[], customerIds: s
       }
     }
 
-    if (hero) {
-      // cash deposits every 2-3 days, weekly payouts on Mondays
+    {
+      // Cash goes to the hub every 2-3 days, or sooner once it passes half the cash limit,
+      // so nobody starts the demo blocked from cash jobs. Weekly payouts on Mondays (hero only).
+      const limit = cashLimitFor(p);
       const mine = txns.filter((t) => t[0] === p.id).sort((a, b) => String(a[5]).localeCompare(String(b[5])));
       let cash = 0;
       let balance = 0;
@@ -528,20 +534,28 @@ async function seedHistory(q: Queryable, partners: PartnerSeed[], customerIds: s
           if (t[1] === 'cash_collected') cash += -(t[2] as number);
         }
         const at = addMinutes(dayEnd, -150); // ~21:30 IST
-        if (cash > 0 && (dayEnd.getTime() - lastDeposit.getTime()) / 86_400_000 >= randInt(2, 3)) {
+        const due = (dayEnd.getTime() - lastDeposit.getTime()) / 86_400_000 >= randInt(2, 3);
+        if (cash > 0 && (due || cash >= limit * CASH_DEPOSIT_SHARE)) {
           extra.push([p.id, 'cash_deposit', cash, null, 'Cash deposited at hub', at.toISOString()]);
           balance += cash;
           cash = 0;
           lastDeposit = dayEnd;
         }
         const weekday = new Date(dayEnd.getTime() - 86_400_000 + 330 * 60_000).getUTCDay();
-        if (weekday === 1 && balance > 500) {
+        if (hero && weekday === 1 && balance > 500) {
           const payAt = addMinutes(addDays(dayEnd, -1), 11 * 60);
           const id = uid();
           payouts.push([id, p.id, balance, 'bank', 'paid', `UTR${randInt(100000000, 999999999)}`, payAt.toISOString(), addMinutes(payAt, 3).toISOString()]);
           extra.push([p.id, 'payout', -balance, null, 'Weekly payout · Bank', payAt.toISOString()]);
           balance = 0;
         }
+      }
+      // today's jobs are not covered above: settle them too if they pushed cash past half the limit
+      for (const t of mine) if (new Date(String(t[5])) >= today && t[1] === 'cash_collected') cash += -(t[2] as number);
+      if (cash > 0 && cash >= limit * CASH_DEPOSIT_SHARE) {
+        const last = mine.length ? new Date(String(mine[mine.length - 1][5])).getTime() : now.getTime();
+        const at = new Date(Math.min(now.getTime() - 60_000, last + 10 * 60_000));
+        extra.push([p.id, 'cash_deposit', cash, null, 'Cash deposited at hub', at.toISOString()]);
       }
       txns.push(...extra);
     }

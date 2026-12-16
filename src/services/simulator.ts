@@ -19,7 +19,7 @@ import {
   ZONE_MAP,
 } from '../config/catalog.js';
 import { env } from '../config/env.js';
-import { db, type Row } from '../db/index.js';
+import { db, withTx, type Row } from '../db/index.js';
 import { haversineKm, moveToward, nearestZone, randomPointNear, type LatLng } from '../lib/geo.js';
 import { conflict } from '../lib/http.js';
 import { log } from '../lib/logger.js';
@@ -42,6 +42,7 @@ import {
 } from './jobs.js';
 import { setDuty } from './partners.js';
 import { botIds, getActiveJob, getPosition, updatePosition } from './presence.js';
+import { addTxn, walletSummary } from './wallet.js';
 
 interface BotState {
   id: string;
@@ -63,6 +64,8 @@ const FEEDBACK = [
 
 const ROAM_SPEED = 7; // m/s while idle
 const DRIVE_SPEED = 55; // m/s while en route (accelerated for demos)
+/** Bots drop their cash at the hub once it passes this share of their cash limit. */
+const BOT_DEPOSIT_SHARE = 0.5;
 
 class Simulator {
   running = false;
@@ -72,6 +75,7 @@ class Simulator {
   private demandTimer: NodeJS.Timeout | null = null;
   private pending = new Set<NodeJS.Timeout>();
   private scheduled = new Set<string>(); // de-dupe "jobId:status" reactions
+  private depositing = new Set<string>();
   private initialised = false;
 
   async init() {
@@ -88,6 +92,14 @@ class Simulator {
       if (!getPosition(r.id)) {
         const p = r.last_lat != null ? { lat: r.last_lat, lng: r.last_lng } : randomPointNear(home, 0.2, 1.5);
         await updatePosition(r.id, p, { persistEveryMs: 0 });
+      }
+    }
+    // Bots over their cash limit get no cash bookings, so settle any cash they carry from before.
+    for (const id of this.bots.keys()) {
+      try {
+        await this.depositBotCash(id);
+      } catch (err) {
+        log.warn(`[sim] cash deposit failed: ${(err as Error).message}`);
       }
     }
     onOffer((partnerId, offer) => {
@@ -225,6 +237,21 @@ class Simulator {
     return this.createRandomJob(near, partnerId);
   }
 
+  /** Deposits all of a bot's cash at the hub once it passes half its cash limit. */
+  async depositBotCash(botId: string) {
+    if (this.depositing.has(botId)) return;
+    this.depositing.add(botId);
+    try {
+      await withTx(async (q) => {
+        const w = await walletSummary(q, botId);
+        if (w.cashInHand <= 0 || w.cashInHand < w.cashLimit * BOT_DEPOSIT_SHARE) return;
+        await addTxn(q, botId, 'cash_deposit', w.cashInHand, { note: 'Cash deposited at hub' });
+      });
+    } finally {
+      this.depositing.delete(botId);
+    }
+  }
+
   // ── bot brains ─────────────────────────────────────────────────────────────
   private async botRespond(botId: string, offerId: string) {
     if (chance(0.86)) await acceptOffer(botId, offerId);
@@ -278,6 +305,7 @@ class Simulator {
         }
         break;
       case 'completed':
+        if (isBot) this.later(randInt(3, 6) * 1000, () => this.depositBotCash(pid));
         if (!row.customer_rating) {
           this.later(randInt(4, 8) * 1000, () =>
             rateByCustomer(row.id, {
